@@ -7,6 +7,19 @@ services:
       - "8000:8000"
     environment:
       EPD_DB_PATH: /data/epaper.db
+      EPD_DB_BUSY_TIMEOUT_MS: "30000"
+    # 显式多进程：跨进程并发由 SQLite BEGIN IMMEDIATE + 唯一约束保证一致。
+    # SQLite 依赖同宿主本地卷与 /dev/shm，多 worker 必须留在同一容器内；
+    # 不要把 epaper-data 换成网络文件系统或跨主机横向扩容。
+    command:
+      - uvicorn
+      - app.main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "2"
     volumes:
       - epaper-data:/data
     restart: unless-stopped

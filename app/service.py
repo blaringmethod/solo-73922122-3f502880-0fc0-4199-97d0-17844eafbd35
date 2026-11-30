@@ -56,7 +56,7 @@ def _get_order_by_no(conn: sqlite3.Connection, order_no: str) -> Optional[sqlite
 
 # ---------------------------------------------------------------- 登记
 def register_screen(width: int, height: int, bitmap: List[List[int]]) -> dict:
-    with _lock, session() as conn:
+    with _lock, session(write=True) as conn:
         if _get_screen(conn) is not None:
             raise ServiceError(409, "电子纸屏已登记，重复登记被拒绝")
         mask = bytearray(width * height)
@@ -64,12 +64,17 @@ def register_screen(width: int, height: int, bitmap: List[List[int]]) -> dict:
             for c in range(width):
                 mask[_idx(r, c, width)] = BIT[bitmap[r][c]]
         ts = _now()
-        conn.execute(
-            "INSERT INTO screens (id, width, height, mask, current_order_id, created_at, updated_at)"
-            " VALUES (1, ?, ?, ?, NULL, ?, ?)",
-            (width, height, bytes(mask), ts, ts),
-        )
-        return get_screen_state(conn)
+        try:
+            conn.execute(
+                "INSERT INTO screens (id, width, height, mask, current_order_id, created_at, updated_at)"
+                " VALUES (1, ?, ?, ?, NULL, ?, ?)",
+                (width, height, bytes(mask), ts, ts),
+            )
+        except sqlite3.IntegrityError as exc:
+            # 两个进程同时首次登记：后到者触发主键冲突，同样按重复登记 409
+            conn.rollback()
+            raise ServiceError(409, f"电子纸屏已登记，重复登记被拒绝（{exc}）") from None
+        return _screen_state(conn)
 
 
 # ---------------------------------------------------------------- 查询
@@ -177,8 +182,14 @@ def get_order(order_no: str) -> dict:
 
 # ---------------------------------------------------------------- 换图开单
 def create_order(width: int, height: int, bitmap: List[List[int]]) -> Tuple[dict, bool]:
-    """返回 (工单或空响应体, created)。无需刷新时 created=False。"""
-    with _lock, session() as conn:
+    """返回 (工单或空响应体, created)。无需刷新时 created=False。
+
+    并发安全：进程内 _lock 保证本进程串行；跨进程由 session(write=True) 的
+    BEGIN IMMEDIATE 取库级写锁串行。两个并发请求都会先取得写锁再读屏面状态，
+    后到者在赢家提交后才会读到 current_order_id 非空，于是稳定返回 409，
+    不会出现「都判定无未结单 -> 都插入工单/框」的半条或重复记录。
+    """
+    with _lock, session(write=True) as conn:
         screen = _get_screen(conn)
         if screen is None:
             raise ServiceError(409, "电子纸屏尚未登记，无法开单")
@@ -213,18 +224,27 @@ def create_order(width: int, height: int, bitmap: List[List[int]]) -> Tuple[dict
                     "created": False,
                     "reason": "no_change_needed",
                     "message": "当前屏面记录与目标图一致，无需刷新，不开工单",
-                    "screen": get_screen_state(conn),
+                    "screen": _screen_state(conn),
                 },
                 False,
             )
 
         rects: List[Rect] = plan_rectangles(mismatch)
         ts = _now()
-        cur = conn.execute(
-            "INSERT INTO orders (order_no, width, height, target, status, created_at)"
-            " VALUES (?, ?, ?, ?, 'open', ?)",
-            (f"WO-{_next_order_seq(conn):04d}", width, height, bytes(target_blob), ts),
-        )
+        seq = _next_order_seq(conn)
+        try:
+            cur = conn.execute(
+                "INSERT INTO orders (order_no, width, height, target, status, created_at)"
+                " VALUES (?, ?, ?, ?, 'open', ?)",
+                (f"WO-{seq:04d}", width, height, bytes(target_blob), ts),
+            )
+        except sqlite3.IntegrityError as exc:
+            # 数据库唯一约束兜底：若不是经本服务的未结单检查拦下（例如外部写入
+            # 的 open 单），这里也统一转成 409，绝不返回 500 或留下半条记录。
+            conn.rollback()
+            raise ServiceError(
+                409, f"开单冲突（{exc}），同一时间最多一张未结单"
+            ) from None
         order_id = cur.lastrowid
         order_no = conn.execute(
             "SELECT order_no FROM orders WHERE id = ?", (order_id,)
@@ -261,17 +281,37 @@ def create_order(width: int, height: int, bitmap: List[List[int]]) -> Tuple[dict
 
 
 def _next_order_seq(conn: sqlite3.Connection) -> int:
-    row = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 AS n FROM orders").fetchone()
-    return int(row["n"])
+    """下一个工单号：取自增序列高水位、现有最大 id、已有单号最大序号的较大值 +1。
+
+    - sqlite_sequence 是 AUTOINCREMENT 的高水位，删除历史行也不会回退/复用单号；
+    - 兼容被外部改过单号的历史库；
+    - 并发写入已由 BEGIN IMMEDIATE 串行化，不会读到同一序列；
+    - 库上另有 order_no UNIQUE 与「至多一张 open 单」触发器兜底。
+    """
+    row = conn.execute(
+        "SELECT"
+        " COALESCE((SELECT MAX(id) FROM orders), 0) AS max_id,"
+        " COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'orders'), 0) AS seq,"
+        " COALESCE((SELECT MAX(CAST(SUBSTR(order_no, 4) AS INTEGER)) FROM orders), 0)"
+        "   AS max_no"
+    ).fetchone()
+    return int(max(row["max_id"], row["seq"], row["max_no"])) + 1
 
 
 # ---------------------------------------------------------------- 回报
 def report_order(order_no: str, statuses: List[str]) -> dict:
-    with _lock, session() as conn:
+    with _lock, session(write=True) as conn:
         order = _get_order_by_no(conn, order_no)
         if order is None:
             raise ServiceError(404, f"工单 {order_no} 不存在")
-        if order["status"] != "open":
+        screen = _get_screen(conn)
+        # 只有仍处于 open 且仍是屏面当前未结单的工单才能被回报；
+        # 并发下这保证同一张单不会被回报两次导致屏面重复记账。
+        if (
+            order["status"] != "open"
+            or screen is None
+            or screen["current_order_id"] != order["id"]
+        ):
             # 重报旧单：直接拒绝，屏面记录不变
             raise ServiceError(409, f"工单 {order_no} 已结单，重报不会改变屏面记录")
 
@@ -283,7 +323,6 @@ def report_order(order_no: str, statuses: List[str]) -> dict:
                 422, f"本单含 {len(rect_rows)} 个框，回报状态数应为 {len(rect_rows)}"
             )
 
-        screen = _get_screen(conn)
         assert screen is not None
         w = screen["width"]
         mask = bytearray(screen["mask"])
@@ -299,13 +338,20 @@ def report_order(order_no: str, statuses: List[str]) -> dict:
                     mask[i] = mask[i] | BIT[v]
 
         ts = _now()
+        # 带条件更新：只有仍是 open 的行才会被改成 reported。若并发下状态已被
+        # 另一事务改写，rowcount 为 0，立即回滚整个事务（含 mask 更新），
+        # 保证屏面不会被同一张单重复记账。
+        cur = conn.execute(
+            "UPDATE orders SET status = 'reported', reported_at = ?"
+            " WHERE id = ? AND status = 'open'",
+            (ts, order["id"]),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            raise ServiceError(409, f"工单 {order_no} 已结单，重报不会改变屏面记录")
         conn.execute(
             "UPDATE screens SET mask = ?, current_order_id = NULL, updated_at = ? WHERE id = 1",
             (bytes(mask), ts),
-        )
-        conn.execute(
-            "UPDATE orders SET status = 'reported', reported_at = ? WHERE id = ?",
-            (ts, order["id"]),
         )
         conn.execute(
             "INSERT INTO reports (order_id, statuses, created_at) VALUES (?, ?, ?)",
